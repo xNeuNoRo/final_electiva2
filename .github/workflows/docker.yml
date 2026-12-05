@@ -1,0 +1,198 @@
+name: Docker CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      image_ref: ${{ steps.publish.outputs.image_ref }}
+    env:
+      IMAGE: xneunoro/final-electiva2
+
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Ejecutar pruebas
+        run: |
+          npm ci
+          npm run test:unit
+          npm run test:integration
+
+      - name: Construir imagen
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          docker build -t "$IMAGE:latest" -t "$IMAGE:$VERSION" .
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Comprobar contenedor
+        run: |
+          set -euo pipefail
+          docker run -d --name final-electiva2-ci -p 127.0.0.1:3000:3000 "$IMAGE:latest"
+          trap 'docker logs final-electiva2-ci || true; docker rm -f hola-mundo-ci || true' EXIT
+
+          ready=false
+          for attempt in $(seq 1 20); do
+            if health=$(curl --fail --silent --show-error --connect-timeout 2 --max-time 3 http://127.0.0.1:3000/health) && [ "$health" = '{"status":"ok"}' ]; then
+              ready=true
+              break
+            fi
+
+            if [ "$(docker inspect --format '{{.State.Running}}' hola-mundo-ci)" != true ]; then
+              echo '::error::El contenedor terminó antes de estar disponible.'
+              exit 1
+            fi
+
+            echo "Esperando al servidor (intento $attempt de 20)..."
+            sleep 1
+          done
+
+          if [ "$ready" != true ]; then
+            echo '::error::El servidor no respondió correctamente a /health.'
+            exit 1
+          fi
+
+          echo "$health"
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3000/ | grep -F 'Hola, mundo'
+          uid=$(docker exec hola-mundo-ci id -u)
+          test "$uid" -gt 0
+
+      - name: Publicar en Docker Hub
+        id: publish
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo '::error::Falta el secret DOCKERHUB_TOKEN.'
+            exit 1
+          fi
+
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username xneunoro --password-stdin
+          trap 'docker logout' EXIT
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest" | tee "$RUNNER_TEMP/docker-push.log"
+
+          digest=$(awk '$2 == "digest:" { print $3 }' "$RUNNER_TEMP/docker-push.log" | tail -n 1)
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::No se pudo obtener el digest publicado.'
+            exit 1
+          fi
+          echo "image_ref=docker.io/$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Desplegar en Render
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+      RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+      IMAGE_REF: ${{ needs.build.outputs.image_ref }}
+
+    steps:
+      - name: Iniciar despliegue de la imagen validada
+        id: render
+        run: |
+          set -euo pipefail
+
+          if [ -z "$RENDER_API_KEY" ] || [ -z "$RENDER_SERVICE_ID" ] || [ -z "$IMAGE_REF" ]; then
+            echo '::error::Faltan credenciales de Render o la referencia de imagen.'
+            exit 1
+          fi
+
+          service_api="https://api.render.com/v1/services/$RENDER_SERVICE_ID"
+          service=$(curl --fail-with-body --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $RENDER_API_KEY" "$service_api")
+          url=$(jq -er '.serviceDetails.url | select(type == "string" and startswith("https://"))' <<< "$service")
+          payload=$(jq -n --arg image "$IMAGE_REF" '{imageUrl: $image}')
+          deploy=$(curl --fail-with-body --silent --show-error --max-time 30 \
+            -X POST -H "Authorization: Bearer $RENDER_API_KEY" \
+            -H 'Content-Type: application/json' -d "$payload" "$service_api/deploys")
+          deploy_id=$(jq -er '.id | select(type == "string" and startswith("dep-"))' <<< "$deploy")
+
+          echo "deploy_id=$deploy_id" >> "$GITHUB_OUTPUT"
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+          echo "Despliegue: $deploy_id"
+          echo "Imagen: $IMAGE_REF"
+          echo "Producción: $url"
+
+      - name: Esperar despliegue activo
+        env:
+          DEPLOY_ID: ${{ steps.render.outputs.deploy_id }}
+        run: |
+          set -euo pipefail
+          deploy_api="https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys/$DEPLOY_ID"
+
+          for attempt in $(seq 1 60); do
+            deploy=$(curl --fail-with-body --silent --show-error \
+              --retry 2 --retry-delay 2 --max-time 15 \
+              -H "Authorization: Bearer $RENDER_API_KEY" "$deploy_api")
+            status=$(jq -er '.status' <<< "$deploy")
+            echo "Render: $status (intento $attempt de 60)"
+
+            case "$status" in
+              live) exit 0 ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "::error::Render terminó con estado $status."
+                exit 1 ;;
+              created|queued|build_in_progress|update_in_progress|pre_deploy_in_progress)
+                sleep 10 ;;
+              *)
+                echo "::error::Estado inesperado de Render: $status"
+                exit 1 ;;
+            esac
+          done
+
+          echo '::error::Render no alcanzó el estado live dentro del tiempo permitido.'
+          exit 1
+
+      - name: Verificar aplicación en producción
+        env:
+          PRODUCTION_URL: ${{ steps.render.outputs.url }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            if health=$(curl --fail --silent --show-error --max-time 15 "$PRODUCTION_URL/health") &&
+              [ "$health" = '{"status":"ok"}' ] &&
+              page=$(curl --fail --silent --show-error --max-time 15 "$PRODUCTION_URL/") &&
+              grep -Fq 'Hola, mundo' <<< "$page"; then
+              echo "$health"
+              echo "Producción verificada: $PRODUCTION_URL"
+              {
+                echo '## Despliegue en producción'
+                echo "- Aplicación: $PRODUCTION_URL"
+                echo "- Imagen: $IMAGE_REF"
+                echo '- Healthcheck: OK'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo '::error::La aplicación no respondió correctamente en producción.'
+          exit 1
