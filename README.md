@@ -13,6 +13,8 @@ npm test
 npm start
 ```
 
+El proyecto incluye 7 pruebas unitarias del router y 5 pruebas de integración HTTP.
+
 Pruebas por separado: `npm run test:unit` y `npm run test:integration`.
 
 ## Docker
@@ -30,5 +32,6 @@ Cada push a `main` ejecuta las pruebas, construye y verifica el contenedor, publ
 
 Secrets: `DOCKERHUB_TOKEN`, `RENDER_API_KEY` y `RENDER_SERVICE_ID`.
 
+- [Aplicación en producción](https://final-electiva2.onrender.com)
 - [Docker Hub](https://hub.docker.com/r/xneunoro/final-electiva2)
 - [GitHub Actions](https://github.com/xNeuNoRo/final_electiva2/actions)
