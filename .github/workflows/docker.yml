@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --name final-electiva2-ci -p 127.0.0.1:3000:3000 "$IMAGE:latest"
-          trap 'docker logs final-electiva2-ci || true; docker rm -f hola-mundo-ci || true' EXIT
+          trap 'docker logs final-electiva2-ci || true; docker rm -f final-electiva2-ci || true' EXIT
 
           ready=false
           for attempt in $(seq 1 20); do
@@ -60,7 +60,7 @@ jobs:
               break
             fi
 
-            if [ "$(docker inspect --format '{{.State.Running}}' hola-mundo-ci)" != true ]; then
+            if [ "$(docker inspect --format '{{.State.Running}}' final-electiva2-ci)" != true ]; then
               echo '::error::El contenedor terminó antes de estar disponible.'
               exit 1
             fi
@@ -76,7 +76,7 @@ jobs:
 
           echo "$health"
           curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3000/ | grep -F 'Hola, mundo'
-          uid=$(docker exec hola-mundo-ci id -u)
+          uid=$(docker exec final-electiva2-ci id -u)
           test "$uid" -gt 0
 
       - name: Publicar en Docker Hub
